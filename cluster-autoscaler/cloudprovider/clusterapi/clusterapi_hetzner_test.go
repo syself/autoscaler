@@ -1,0 +1,180 @@
+/*
+Copyright The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package clusterapi
+
+import (
+	"testing"
+
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/autoscaler/cluster-autoscaler/cloudprovider"
+)
+
+// failedInfrastructureReady is the InfrastructureReady condition that Cluster API sets on the
+// Machine when the HCloudMachine failed to create its server. The message is the summary of the
+// HCloudMachine Ready condition.
+func failedInfrastructureReady() map[string]interface{} {
+	return map[string]interface{}{
+		"type":   "InfrastructureReady",
+		"status": "False",
+		"reason": "NotReady",
+		"message": "* ServerCreated: Server creation failed with an irrecoverable error: server type cx33 " +
+			"unavailable (resource_unavailable). If the requested resources (server type or location) become " +
+			"available again, delete the Machine to trigger a new creation attempt.",
+	}
+}
+
+func TestHCloudServerCreateFailed(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		kind       string
+		status     map[string]interface{}
+		wantFailed bool
+	}{
+		{
+			name:       "v1beta2 Machine with the condition in status.conditions",
+			kind:       "HCloudMachine",
+			status:     map[string]interface{}{"conditions": []interface{}{failedInfrastructureReady()}},
+			wantFailed: true,
+		},
+		{
+			name: "v1beta1 Machine with the condition in status.v1beta2.conditions",
+			kind: "HCloudMachine",
+			status: map[string]interface{}{"v1beta2": map[string]interface{}{
+				"conditions": []interface{}{failedInfrastructureReady()},
+			}},
+			wantFailed: true,
+		},
+		{
+			name: "another problem of the HCloudMachine",
+			kind: "HCloudMachine",
+			status: map[string]interface{}{"conditions": []interface{}{map[string]interface{}{
+				"type": "InfrastructureReady", "status": "False", "reason": "NotReady",
+				"message": "* ServerCreated: failed to create HCloud server: rate limit exceeded",
+			}}},
+		},
+		{
+			name: "infrastructure ready",
+			kind: "HCloudMachine",
+			status: map[string]interface{}{"conditions": []interface{}{map[string]interface{}{
+				"type": "InfrastructureReady", "status": "True", "reason": "Ready",
+			}}},
+		},
+		{
+			name:   "other infrastructure kind",
+			kind:   "DockerMachine",
+			status: map[string]interface{}{"conditions": []interface{}{failedInfrastructureReady()}},
+		},
+		{
+			name:   "no conditions",
+			kind:   "HCloudMachine",
+			status: map[string]interface{}{},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			machine := &unstructured.Unstructured{Object: map[string]interface{}{
+				"spec":   map[string]interface{}{"infrastructureRef": map[string]interface{}{"kind": tc.kind}},
+				"status": tc.status,
+			}}
+			if failed := hcloudServerCreateFailed(machine); failed != tc.wantFailed {
+				t.Fatalf("expected failed=%v, got %v", tc.wantFailed, failed)
+			}
+		})
+	}
+}
+
+func TestNodeGroupWithFailedHCloudMachine(t *testing.T) {
+	test := func(t *testing.T, condition map[string]interface{}, wantFailed bool) {
+		controller := NewTestMachineController(t)
+		defer controller.Stop()
+
+		testConfig := NewTestConfigBuilder().ForMachineDeployment().WithNodeCount(3).WithAnnotations(map[string]string{
+			nodeGroupMinSizeAnnotationKey: "1",
+			nodeGroupMaxSizeAnnotationKey: "10",
+		}).Build()
+		if err := controller.AddTestConfigs(testConfig); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		// Turn one Machine into a Machine whose server was never created.
+		machine := testConfig.machines[0].DeepCopy()
+		unstructured.RemoveNestedField(machine.Object, "spec", "providerID")
+		unstructured.RemoveNestedField(machine.Object, "status", "nodeRef")
+		if err := unstructured.SetNestedField(machine.Object, "HCloudMachine", "spec", "infrastructureRef", "kind"); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if err := unstructured.SetNestedSlice(machine.Object, []interface{}{condition}, "status", "conditions"); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if err := controller.UpdateResource(controller.machineInformer, controller.machineResource, machine); err != nil {
+			t.Fatalf("unexpected error updating machine: %v", err)
+		}
+
+		nodegroups, err := controller.nodeGroups()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if l := len(nodegroups); l != 1 {
+			t.Fatalf("expected 1 nodegroup, got %d", l)
+		}
+		instances, err := nodegroups[0].Nodes()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		failedID := createFailedMachineNormalizedProviderID(machine.GetNamespace(), machine.GetName())
+		pendingID := createPendingMachineProviderID(machine.GetNamespace(), machine.GetName())
+		var instance *cloudprovider.Instance
+		for i := range instances {
+			if instances[i].Id == failedID || instances[i].Id == pendingID {
+				instance = &instances[i]
+			}
+		}
+		if instance == nil {
+			t.Fatalf("expected an instance for machine %q, got %v", machine.GetName(), instances)
+		}
+
+		if !wantFailed {
+			if instance.Id != pendingID {
+				t.Fatalf("expected pending instance %q, got %q", pendingID, instance.Id)
+			}
+			if instance.Status == nil || instance.Status.ErrorInfo != nil {
+				t.Fatalf("expected a creating instance without an error, got %+v", instance.Status)
+			}
+			return
+		}
+
+		if instance.Id != failedID {
+			t.Fatalf("expected failed instance %q, got %q", failedID, instance.Id)
+		}
+		if instance.Status == nil || instance.Status.State != cloudprovider.InstanceCreating {
+			t.Fatalf("expected a creating instance, got %+v", instance.Status)
+		}
+		if instance.Status.ErrorInfo == nil || instance.Status.ErrorInfo.ErrorCode != "ProvisioningFailed" {
+			t.Fatalf("expected error code ProvisioningFailed, got %+v", instance.Status.ErrorInfo)
+		}
+	}
+
+	t.Run("server create failed and is not retried", func(t *testing.T) {
+		test(t, failedInfrastructureReady(), true)
+	})
+	t.Run("server create still retried", func(t *testing.T) {
+		test(t, map[string]interface{}{
+			"type": "InfrastructureReady", "status": "False", "reason": "NotReady",
+			"message": "* ServerCreated: failed to create HCloud server: rate limit exceeded",
+		}, false)
+	})
+}

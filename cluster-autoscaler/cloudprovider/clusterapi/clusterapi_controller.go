@@ -714,12 +714,20 @@ func (c *machineController) findScalableResourceProviderIDs(scalableResource *un
 		// Look for a node reference in the status, a machine without a node reference, and that is also not
 		// in failed or deleting state, has not yet become a node, and should be marked as pending.
 		// We give these machines normalized provider IDs to aid in the filtering process.
+		// One exception: the Cluster API Provider Hetzner does not set status.failureMessage. When its
+		// HCloudMachine failed to create the server and will not retry, we give the machine a failed
+		// provider ID instead, so the autoscaler backs off the node group right away.
 		_, found, err = unstructured.NestedFieldCopy(machine.UnstructuredContent(), "status", "nodeRef")
 		if err != nil {
 			return nil, err
 		}
 
 		if !found {
+			if hcloudServerCreateFailed(machine) {
+				providerIDs = append(providerIDs, createFailedMachineNormalizedProviderID(machine.GetNamespace(), machine.GetName()))
+				continue
+			}
+
 			klog.V(4).Infof("Status.NodeRef of machine %q is currently nil", machine.GetName())
 			providerIDs = append(providerIDs, createPendingMachineProviderID(machine.GetNamespace(), machine.GetName()))
 			continue
