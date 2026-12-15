@@ -116,6 +116,20 @@ func (ng *nodegroup) DeleteNodes(nodes []*corev1.Node) error {
 		return fmt.Errorf("min size reached, nodes will not be deleted")
 	}
 
+	// Machines that failed to provision never became nodes, so this request does not come from a
+	// scale-down decision. During a rollout, Cluster API takes the lower replica count from the old
+	// MachineSets, which would remove running nodes instead of the failed Machines.
+	onlyFailed := allFailedMachines(nodes)
+	if onlyFailed {
+		rollingOut, err := ng.IsMachineDeploymentAndRollingOut()
+		if err != nil {
+			return err
+		}
+		if rollingOut {
+			return fmt.Errorf("%s is rolling out, failed machines will not be deleted", ng.Id())
+		}
+	}
+
 	// Step 1: Verify all nodes belong to this node group.
 	for _, node := range nodes {
 		actualNodeGroup, err := ng.machineController.nodeGroupForNode(node)
@@ -135,17 +149,10 @@ func (ng *nodegroup) DeleteNodes(nodes []*corev1.Node) error {
 		}
 	}
 
-	// Machines that failed to provision never became nodes. If removing all of
-	// them would go below minSize, remove as many as minSize allows and keep the rest.
-	if deletable := replicas - ng.MinSize(); len(nodes) > deletable && allFailedMachines(nodes) {
-		klog.Warningf("%s: removing %d of %d machines that failed to provision, minSize is %d", ng.Id(), deletable, len(nodes), ng.MinSize())
-		nodes = nodes[:deletable]
-	}
-
 	// Step 2: if deleting len(nodes) would make the replica count
 	// < minSize, then the request to delete that many nodes is bogus
-	// and we fail fast.
-	if replicas-len(nodes) < ng.MinSize() {
+	// and we fail fast. Of failed machines, step 3 removes as many as minSize allows.
+	if !onlyFailed && replicas-len(nodes) < ng.MinSize() {
 		return fmt.Errorf("unable to delete %d machines in %q, machine replicas are %d, minSize is %d", len(nodes), ng.Id(), replicas, ng.MinSize())
 	}
 
@@ -235,6 +242,11 @@ func (ng *nodegroup) DeleteNodes(nodes []*corev1.Node) error {
 			// through the regular scale-down path, which this path bypasses.
 			klog.V(4).Infof("Machine %q registered a Node after the pending removal request, skipping deletion", machine.GetName())
 			continue
+		}
+
+		if onlyFailed && replicas <= ng.MinSize() {
+			klog.Warningf("%s: min size %d reached, keeping the remaining failed machines", ng.Id(), ng.MinSize())
+			break
 		}
 
 		if err := nodeGroup.scalableResource.MarkMachineForDeletion(machine); err != nil {

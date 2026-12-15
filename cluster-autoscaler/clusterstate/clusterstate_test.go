@@ -1787,3 +1787,53 @@ type mockMetrics struct {
 func (m *mockMetrics) RegisterFailedScaleUp(reason metrics.FailedScaleUpReason, gpuResourceName, gpuType string) {
 	m.Called(reason, gpuResourceName, gpuType)
 }
+
+// createErrorNodeGroup is a node group with instances that failed to be created.
+type createErrorNodeGroup struct {
+	cloudprovider.NodeGroup
+	failed int
+}
+
+func (g *createErrorNodeGroup) Nodes() ([]cloudprovider.Instance, error) {
+	instances, err := g.NodeGroup.Nodes()
+	for i := 0; i < g.failed; i++ {
+		instances = append(instances, cloudprovider.Instance{
+			Id: fmt.Sprintf("failed-%d", i),
+			Status: &cloudprovider.InstanceStatus{
+				State:     cloudprovider.InstanceCreating,
+				ErrorInfo: &cloudprovider.InstanceErrorInfo{ErrorClass: cloudprovider.OtherErrorClass, ErrorCode: "ProvisioningFailed"},
+			},
+		})
+	}
+	return instances, err
+}
+
+func TestNodeGroupHealthyWithFailedInstances(t *testing.T) {
+	now := time.Now()
+	for name, tc := range map[string]struct {
+		target, ready, failed int
+		wantHealthy           bool
+	}{
+		"the only instance failed":         {target: 1, ready: 0, failed: 1, wantHealthy: true},
+		"most instances failed":            {target: 10, ready: 3, failed: 7, wantHealthy: true},
+		"nodes missing for another reason": {target: 10, ready: 3, failed: 1, wantHealthy: false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			provider := testprovider.NewTestCloudProviderBuilder().Build()
+			provider.AddNodeGroup("ng1", tc.target, 20, tc.target)
+			var nodes []*apiv1.Node
+			for i := 0; i < tc.ready; i++ {
+				node := BuildTestNode(fmt.Sprintf("ng1-%d", i), 1000, 1000)
+				SetNodeReadyState(node, true, now.Add(-time.Hour))
+				provider.AddNode("ng1", node)
+				nodes = append(nodes, node)
+			}
+			provider.InsertNodeGroup(&createErrorNodeGroup{NodeGroup: provider.GetNodeGroup("ng1"), failed: tc.failed})
+
+			fakeLogRecorder, _ := utils.NewStatusMapRecorder(&fake.Clientset{}, "kube-system", kube_record.NewFakeRecorder(5), false, "some-map")
+			clusterstate := NewClusterStateRegistry(provider, ClusterStateRegistryConfig{MaxTotalUnreadyPercentage: 45, OkTotalUnreadyCount: 3}, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), asyncnodegroups.NewDefaultAsyncNodeGroupStateChecker())
+			assert.NoError(t, clusterstate.UpdateNodes(nodes, nil, now))
+			assert.Equal(t, tc.wantHealthy, clusterstate.IsNodeGroupHealthy("ng1"))
+		})
+	}
+}

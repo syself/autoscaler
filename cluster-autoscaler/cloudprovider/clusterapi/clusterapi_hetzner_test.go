@@ -19,10 +19,12 @@ package clusterapi
 import (
 	"context"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/autoscaler/cluster-autoscaler/cloudprovider"
 )
 
@@ -265,6 +267,87 @@ func TestDeleteFailedHCloudMachinesKeepsMinSize(t *testing.T) {
 			}
 			if marked != tc.wantMarked {
 				t.Errorf("expected %d machines marked for deletion, got %d", tc.wantMarked, marked)
+			}
+		})
+	}
+}
+
+func TestDeleteFailedHCloudMachineKeepsReadyMachines(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		rollingOut   bool
+		wantReplicas int
+		wantErr      bool
+	}{
+		{name: "the machine is not deleted between the calls", wantReplicas: 9},
+		{name: "rollout in progress", rollingOut: true, wantReplicas: 10, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			controller := NewTestMachineController(t)
+			defer controller.Stop()
+
+			testConfig := NewTestConfigBuilder().ForMachineDeployment().WithNodeCount(10).WithAnnotations(map[string]string{
+				nodeGroupMinSizeAnnotationKey: "1",
+				nodeGroupMaxSizeAnnotationKey: "10",
+			}).Build()
+			testConfig.machineSet.SetAnnotations(map[string]string{machineDeploymentRevisionAnnotation: "2"})
+			testConfig.machineSet.SetLabels(map[string]string{machineDeploymentNameLabel: testConfig.machineDeployment.GetName()})
+			if err := controller.AddTestConfigs(testConfig); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if tc.rollingOut {
+				oldMachineSet := testConfig.machineSet.DeepCopy()
+				oldMachineSet.SetName("old-revision")
+				oldMachineSet.SetUID("old-revision")
+				oldMachineSet.SetAnnotations(map[string]string{machineDeploymentRevisionAnnotation: "1"})
+				if err := controller.CreateResource(controller.machineSetInformer, controller.machineSetResource, oldMachineSet); err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+			}
+
+			machine := testConfig.machines[0].DeepCopy()
+			unstructured.RemoveNestedField(machine.Object, "spec", "providerID")
+			unstructured.RemoveNestedField(machine.Object, "status", "nodeRef")
+			if err := unstructured.SetNestedField(machine.Object, "HCloudMachine", "spec", "infrastructureRef", "kind"); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if err := unstructured.SetNestedSlice(machine.Object, []interface{}{failedInfrastructureReady()}, "status", "conditions"); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if err := controller.UpdateResource(controller.machineInformer, controller.machineResource, machine); err != nil {
+				t.Fatalf("unexpected error updating machine: %v", err)
+			}
+			node := &corev1.Node{Spec: corev1.NodeSpec{
+				ProviderID: createFailedMachineNormalizedProviderID(machine.GetNamespace(), machine.GetName()),
+			}}
+
+			for i := 0; i < 3; i++ {
+				nodegroups, err := controller.nodeGroups()
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if err := nodegroups[0].DeleteNodes([]*corev1.Node{node}); (err != nil) != tc.wantErr {
+					t.Fatalf("call %d: expected error=%v, got %v", i+1, tc.wantErr, err)
+				}
+				// Wait until the informer has the annotation set by the first call.
+				if err := wait.PollUntilContextTimeout(context.Background(), 10*time.Millisecond, 5*time.Second, true, func(context.Context) (bool, error) {
+					cached, err := controller.findMachine(machine.GetNamespace() + "/" + machine.GetName())
+					if err != nil || cached == nil {
+						return false, err
+					}
+					_, marked := cached.GetAnnotations()[machineDeleteAnnotationKey]
+					return marked != tc.wantErr, nil
+				}); err != nil {
+					t.Fatalf("call %d: unexpected deletion mark on the machine: %v", i+1, err)
+				}
+				replicas, err := nodegroups[0].(*nodegroup).scalableResource.Replicas()
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if replicas != tc.wantReplicas {
+					t.Fatalf("call %d: expected %d replicas, got %d", i+1, tc.wantReplicas, replicas)
+				}
 			}
 		})
 	}
