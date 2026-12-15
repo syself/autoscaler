@@ -664,8 +664,12 @@ func (csr *ClusterStateRegistry) updateAcceptableRanges(targetSize map[string]in
 	for _, nodeGroup := range csr.getRunningNodeGroups() {
 		size := targetSize[nodeGroup.Id()]
 		readiness := csr.perNodeGroupReadiness[nodeGroup.Id()]
+		// Instances that failed to be created never register, and unlike other missing instances they
+		// are not in LongUnregistered. Without this a node group that keeps them at its min size
+		// would stay unhealthy and never scale up again.
+		failedInstances, _, _ := csr.buildInstanceToErrorCodeMappings(csr.cloudProviderNodeInstances[nodeGroup.Id()])
 		result[nodeGroup.Id()] = AcceptableRange{
-			MinNodes:      size - len(readiness.LongUnregistered),
+			MinNodes:      max(0, size-len(readiness.LongUnregistered)-len(failedInstances)),
 			MaxNodes:      size,
 			CurrentTarget: size,
 		}
