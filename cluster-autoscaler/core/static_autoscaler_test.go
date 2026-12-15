@@ -3739,3 +3739,91 @@ func TestStaticAutoscalerWithNodeDeclaredFeatures(t *testing.T) {
 		})
 	}
 }
+
+// failedInstanceNodeGroup is a node group at its min size with one instance that failed to be
+// created. Like the Cluster API node group, it refuses every change that goes below the min size.
+type failedInstanceNodeGroup struct {
+	cloudprovider.NodeGroup
+}
+
+func (g *failedInstanceNodeGroup) Nodes() ([]cloudprovider.Instance, error) {
+	instances, err := g.NodeGroup.Nodes()
+	return append(instances, cloudprovider.Instance{
+		Id: "failed-instance",
+		Status: &cloudprovider.InstanceStatus{
+			State:     cloudprovider.InstanceCreating,
+			ErrorInfo: &cloudprovider.InstanceErrorInfo{ErrorClass: cloudprovider.OtherErrorClass, ErrorCode: "ProvisioningFailed"},
+		},
+	}), err
+}
+
+func (g *failedInstanceNodeGroup) DeleteNodes([]*apiv1.Node) error {
+	return fmt.Errorf("min size reached, nodes will not be deleted")
+}
+
+func (g *failedInstanceNodeGroup) DecreaseTargetSize(int) error {
+	return fmt.Errorf("size decrease too large")
+}
+
+// TestStaticAutoscalerRunOnceWithFailedInstanceAtMinSize checks that a failed instance in a node
+// group at its min size does not fail the loop, and that other node groups still scale up.
+func TestStaticAutoscalerRunOnceWithFailedInstanceAtMinSize(t *testing.T) {
+	now := time.Now()
+	var nodes []*apiv1.Node
+	var pods []*apiv1.Pod
+	for _, name := range []string{"reserved-1", "reserved-2", "other-1"} {
+		node := BuildTestNode(name, 1000, 1000)
+		SetNodeReadyState(node, true, now.Add(-time.Hour))
+		nodes = append(nodes, node)
+		pod := BuildTestPod("pod-"+name, 900, 100)
+		pod.Spec.NodeName = name
+		pods = append(pods, pod)
+	}
+
+	setupConfig := &autoscalerSetupConfig{
+		autoscalingOptions: config.AutoscalingOptions{
+			NodeGroupDefaults:              config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 5 * time.Minute},
+			EstimatorName:                  estimator.BinpackingEstimatorName,
+			EnforceNodeGroupMinSize:        true,
+			MaxNodesTotal:                  10,
+			MaxCoresTotal:                  10,
+			MaxMemoryTotal:                 100000,
+			MaxNodeGroupBinpackingDuration: time.Second,
+		},
+		nodeGroups: []*nodeGroup{
+			{name: "reserved", min: 3, max: 3, nodes: nodes[:2]},
+			{name: "other", min: 1, max: 10, nodes: nodes[2:]},
+		},
+		nodeStateUpdateTime: now,
+		mocks:               newCommonMocks(),
+		clusterStateConfig:  clusterstate.ClusterStateRegistryConfig{OkTotalUnreadyCount: 1},
+	}
+	autoscaler, err := setupAutoscaler(setupConfig)
+	assert.NoError(t, err)
+	provider := autoscaler.CloudProvider.(*testprovider.TestCloudProvider)
+	reserved := provider.GetNodeGroup("reserved").(*testprovider.TestNodeGroup)
+	reserved.SetTargetSize(3)
+	provider.InsertNodeGroup(&failedInstanceNodeGroup{reserved})
+
+	mocks := setupConfig.mocks
+	mocks.readyNodeLister.SetNodes(nodes)
+	mocks.allNodeLister.SetNodes(nodes)
+	mocks.daemonSetLister.On("List", labels.Everything()).Return([]*appsv1.DaemonSet{}, nil)
+	mocks.podDisruptionBudgetLister.On("List").Return([]*policyv1.PodDisruptionBudget{}, nil)
+
+	// The size mismatch is old enough to be fixed after 5 minutes, and the fix is refused each time.
+	mocks.allPodLister.On("List").Return(pods, nil).Times(5)
+	for _, minutes := range []int{0, 4, 6, 12, 20} {
+		assert.NoError(t, autoscaler.RunOnce(now.Add(time.Duration(minutes)*time.Minute)), "loop after %d minutes", minutes)
+	}
+
+	// The failed instance must not count as capacity for the pending pod.
+	mocks.allPodLister.On("List").Return(append(pods, BuildTestPod("pending", 900, 100, MarkUnschedulable())), nil).Once()
+	mocks.onScaleUp.On("ScaleUp", "other", 1).Return(nil).Once()
+	assert.NoError(t, autoscaler.RunOnce(now.Add(21*time.Minute)))
+	mocks.onScaleUp.AssertExpectations(t)
+
+	size, err := reserved.TargetSize()
+	assert.NoError(t, err)
+	assert.Equal(t, 3, size)
+}

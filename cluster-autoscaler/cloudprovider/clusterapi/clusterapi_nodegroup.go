@@ -135,6 +135,13 @@ func (ng *nodegroup) DeleteNodes(nodes []*corev1.Node) error {
 		}
 	}
 
+	// Machines that failed to provision never became nodes. If removing all of
+	// them would go below minSize, remove as many as minSize allows and keep the rest.
+	if deletable := replicas - ng.MinSize(); len(nodes) > deletable && allFailedMachines(nodes) {
+		klog.Warningf("%s: removing %d of %d machines that failed to provision, minSize is %d", ng.Id(), deletable, len(nodes), ng.MinSize())
+		nodes = nodes[:deletable]
+	}
+
 	// Step 2: if deleting len(nodes) would make the replica count
 	// < minSize, then the request to delete that many nodes is bogus
 	// and we fail fast.
@@ -218,6 +225,16 @@ func (ng *nodegroup) DeleteNodes(nodes []*corev1.Node) error {
 	}
 
 	return nil
+}
+
+// allFailedMachines returns true when every given node stands for a Machine in failed state.
+func allFailedMachines(nodes []*corev1.Node) bool {
+	for _, node := range nodes {
+		if !isFailedMachineProviderID(normalizedProviderID(node.Spec.ProviderID)) {
+			return false
+		}
+	}
+	return true
 }
 
 // ForceDeleteNodes deletes nodes from the group regardless of constraints.
