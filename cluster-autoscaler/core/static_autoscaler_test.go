@@ -4025,6 +4025,7 @@ func TestStaticAutoscalerScaleDownCustomQuota(t *testing.T) {
 // created. Like the Cluster API node group, it refuses every change that goes below the min size.
 type failedInstanceNodeGroup struct {
 	cloudprovider.NodeGroup
+	deleteRequests []string
 }
 
 func (g *failedInstanceNodeGroup) Nodes() ([]cloudprovider.Instance, error) {
@@ -4038,7 +4039,10 @@ func (g *failedInstanceNodeGroup) Nodes() ([]cloudprovider.Instance, error) {
 	}), err
 }
 
-func (g *failedInstanceNodeGroup) DeleteNodes([]*apiv1.Node) error {
+func (g *failedInstanceNodeGroup) DeleteNodes(nodes []*apiv1.Node) error {
+	for _, node := range nodes {
+		g.deleteRequests = append(g.deleteRequests, node.Spec.ProviderID)
+	}
 	return fmt.Errorf("min size reached, nodes will not be deleted")
 }
 
@@ -4047,7 +4051,8 @@ func (g *failedInstanceNodeGroup) DecreaseTargetSize(int) error {
 }
 
 // TestStaticAutoscalerRunOnceWithFailedInstanceAtMinSize checks that a failed instance in a node
-// group at its min size does not fail the loop, and that other node groups still scale up.
+// group at its min size does not fail the loop, that the autoscaler asks to delete it, that the node
+// group stays healthy, and that other node groups still scale up.
 func TestStaticAutoscalerRunOnceWithFailedInstanceAtMinSize(t *testing.T) {
 	now := time.Now()
 	var nodes []*apiv1.Node
@@ -4077,14 +4082,18 @@ func TestStaticAutoscalerRunOnceWithFailedInstanceAtMinSize(t *testing.T) {
 		},
 		nodeStateUpdateTime: now,
 		mocks:               newCommonMocks(),
-		clusterStateConfig:  clusterstate.ClusterStateRegistryConfig{OkTotalUnreadyCount: 1},
+		// A node group with any node missing, other than the failed instance, is unhealthy.
+		clusterStateConfig: clusterstate.ClusterStateRegistryConfig{OkTotalUnreadyCount: 0},
 	}
 	autoscaler, err := setupAutoscaler(setupConfig)
 	assert.NoError(t, err)
 	provider := autoscaler.CloudProvider.(*testprovider.TestCloudProvider)
 	reserved := provider.GetNodeGroup("reserved").(*testprovider.TestNodeGroup)
 	reserved.SetTargetSize(3)
-	provider.InsertNodeGroup(&failedInstanceNodeGroup{reserved})
+	ng := &failedInstanceNodeGroup{NodeGroup: reserved}
+	provider.InsertNodeGroup(ng)
+	// The setup filled the instance cache before the node group above replaced the plain one.
+	autoscaler.clusterStateRegistry.InvalidateNodeInstancesCacheEntry(ng)
 
 	mocks := setupConfig.mocks
 	mocks.readyNodeLister.SetNodes(nodes)
@@ -4107,4 +4116,6 @@ func TestStaticAutoscalerRunOnceWithFailedInstanceAtMinSize(t *testing.T) {
 	size, err := reserved.TargetSize()
 	assert.NoError(t, err)
 	assert.Equal(t, 3, size)
+	assert.Contains(t, ng.deleteRequests, "failed-instance")
+	assert.True(t, autoscaler.clusterStateRegistry.IsNodeGroupHealthy("reserved"))
 }

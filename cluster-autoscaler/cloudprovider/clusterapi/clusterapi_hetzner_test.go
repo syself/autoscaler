@@ -189,6 +189,7 @@ func TestDeleteFailedHCloudMachinesKeepsMinSize(t *testing.T) {
 		name         string
 		minSize      string
 		withReady    bool
+		firstMarked  bool
 		wantReplicas int
 		wantMarked   int
 		wantErr      bool
@@ -196,6 +197,7 @@ func TestDeleteFailedHCloudMachinesKeepsMinSize(t *testing.T) {
 		{name: "all failed machines fit above min size", minSize: "2", wantReplicas: 2, wantMarked: 2},
 		{name: "only one failed machine fits above min size", minSize: "3", wantReplicas: 3, wantMarked: 1},
 		{name: "at min size", minSize: "4", wantReplicas: 4, wantErr: true},
+		{name: "a machine marked by an earlier call does not use up the room above min size", minSize: "3", firstMarked: true, wantReplicas: 3, wantMarked: 2},
 		{name: "a ready machine in the request is never dropped silently", minSize: "3", withReady: true, wantReplicas: 4, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -211,8 +213,11 @@ func TestDeleteFailedHCloudMachinesKeepsMinSize(t *testing.T) {
 			}
 
 			var nodes []*corev1.Node
-			for _, m := range testConfig.machines[:2] {
+			for i, m := range testConfig.machines[:2] {
 				machine := m.DeepCopy()
+				if i == 0 && tc.firstMarked {
+					machine.SetAnnotations(map[string]string{machineDeleteAnnotationKey: time.Now().String()})
+				}
 				unstructured.RemoveNestedField(machine.Object, "spec", "providerID")
 				unstructured.RemoveNestedField(machine.Object, "status", "nodeRef")
 				if err := unstructured.SetNestedField(machine.Object, "HCloudMachine", "spec", "infrastructureRef", "kind"); err != nil {
@@ -348,6 +353,98 @@ func TestDeleteFailedHCloudMachineKeepsReadyMachines(t *testing.T) {
 				if replicas != tc.wantReplicas {
 					t.Fatalf("call %d: expected %d replicas, got %d", i+1, tc.wantReplicas, replicas)
 				}
+			}
+		})
+	}
+}
+
+// During a rollout, Cluster API takes a lower replica count from the old MachineSets, so
+// DecreaseTargetSize would remove a running node instead of the failed Machine of the new MachineSet.
+func TestDecreaseTargetSizeKeepsRunningNodesDuringRollout(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		rollingOut   bool
+		wantReplicas int
+		wantErr      bool
+	}{
+		{name: "no rollout", wantReplicas: 2},
+		{name: "rollout with maxUnavailable 1", rollingOut: true, wantReplicas: 3, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			controller := NewTestMachineController(t)
+			defer controller.Stop()
+
+			testConfig := NewTestConfigBuilder().ForMachineDeployment().WithNodeCount(3).WithAnnotations(map[string]string{
+				nodeGroupMinSizeAnnotationKey: "1",
+				nodeGroupMaxSizeAnnotationKey: "10",
+			}).Build()
+			testConfig.machineSet.SetAnnotations(map[string]string{machineDeploymentRevisionAnnotation: "2"})
+			testConfig.machineSet.SetLabels(map[string]string{machineDeploymentNameLabel: testConfig.machineDeployment.GetName()})
+			if err := controller.AddTestConfigs(testConfig); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			// Cluster API removed one old node first. The two old Machines still run, and the new
+			// Machine that replaces the removed node failed.
+			oldMachineSet := testConfig.machineSet.DeepCopy()
+			oldMachineSet.SetName("old-revision")
+			oldMachineSet.SetUID("old-revision")
+			oldMachineSet.SetAnnotations(map[string]string{machineDeploymentRevisionAnnotation: "1"})
+			if err := unstructured.SetNestedField(oldMachineSet.Object, int64(2), "spec", "replicas"); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tc.rollingOut {
+				if err := controller.CreateResource(controller.machineSetInformer, controller.machineSetResource, oldMachineSet); err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+			}
+
+			for i, m := range testConfig.machines {
+				machine := m.DeepCopy()
+				if i == 0 {
+					unstructured.RemoveNestedField(machine.Object, "spec", "providerID")
+					unstructured.RemoveNestedField(machine.Object, "status", "nodeRef")
+					if err := unstructured.SetNestedField(machine.Object, "HCloudMachine", "spec", "infrastructureRef", "kind"); err != nil {
+						t.Fatalf("unexpected error: %v", err)
+					}
+					if err := unstructured.SetNestedSlice(machine.Object, []interface{}{failedInfrastructureReady()}, "status", "conditions"); err != nil {
+						t.Fatalf("unexpected error: %v", err)
+					}
+				} else if tc.rollingOut {
+					owner := machine.GetOwnerReferences()[0]
+					owner.Name = oldMachineSet.GetName()
+					owner.UID = oldMachineSet.GetUID()
+					machine.SetOwnerReferences([]metav1.OwnerReference{owner})
+				}
+				if err := controller.UpdateResource(controller.machineInformer, controller.machineResource, machine); err != nil {
+					t.Fatalf("unexpected error updating machine: %v", err)
+				}
+			}
+
+			nodegroups, err := controller.nodeGroups()
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if l := len(nodegroups); l != 1 {
+				t.Fatalf("expected 1 nodegroup, got %d", l)
+			}
+			ng := nodegroups[0].(*nodegroup)
+			if rollingOut, err := ng.IsMachineDeploymentAndRollingOut(); err != nil || rollingOut != tc.rollingOut {
+				t.Fatalf("expected rollingOut=%v, got %v (err %v)", tc.rollingOut, rollingOut, err)
+			}
+
+			// fixNodeGroupSize asks for this decrease after max-node-provision-time, because the
+			// target size is 3 and only 2 nodes are registered.
+			if err := ng.DecreaseTargetSize(-1); (err != nil) != tc.wantErr {
+				t.Errorf("expected error=%v, got %v", tc.wantErr, err)
+			}
+
+			replicas, err := ng.scalableResource.Replicas()
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if replicas != tc.wantReplicas {
+				t.Errorf("expected %d replicas, got %d", tc.wantReplicas, replicas)
 			}
 		})
 	}
