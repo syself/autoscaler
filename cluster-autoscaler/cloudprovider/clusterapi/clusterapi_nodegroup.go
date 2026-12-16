@@ -116,6 +116,20 @@ func (ng *nodegroup) DeleteNodes(nodes []*corev1.Node) error {
 		return fmt.Errorf("min size reached, nodes will not be deleted")
 	}
 
+	// Machines that failed to provision never became nodes, so this request does not come from a
+	// scale-down decision. During a rollout, Cluster API takes the lower replica count from the old
+	// MachineSets, which would remove running nodes instead of the failed Machines.
+	onlyFailed := allFailedMachines(nodes)
+	if onlyFailed {
+		rollingOut, err := ng.IsMachineDeploymentAndRollingOut()
+		if err != nil {
+			return err
+		}
+		if rollingOut {
+			return fmt.Errorf("node group %q is rolling out, failed machines will not be deleted", ng.Id())
+		}
+	}
+
 	// Step 1: Verify all nodes belong to this node group.
 	for _, node := range nodes {
 		actualNodeGroup, err := ng.machineController.nodeGroupForNode(node)
@@ -137,8 +151,8 @@ func (ng *nodegroup) DeleteNodes(nodes []*corev1.Node) error {
 
 	// Step 2: if deleting len(nodes) would make the replica count
 	// < minSize, then the request to delete that many nodes is bogus
-	// and we fail fast.
-	if replicas-len(nodes) < ng.MinSize() {
+	// and we fail fast. Of failed machines, step 3 removes as many as minSize allows.
+	if !onlyFailed && replicas-len(nodes) < ng.MinSize() {
 		return fmt.Errorf("unable to delete %d machines in %q, machine replicas are %d, minSize is %d", len(nodes), ng.Id(), replicas, ng.MinSize())
 	}
 
@@ -156,7 +170,8 @@ func (ng *nodegroup) DeleteNodes(nodes []*corev1.Node) error {
 			return err
 		}
 
-		machine, err := ng.machineController.findMachineByProviderID(normalizedProviderString(node.Spec.ProviderID))
+		providerID := normalizedProviderString(node.Spec.ProviderID)
+		machine, err := ng.machineController.findMachineByProviderID(providerID)
 		if err != nil && !k8serrors.IsNotFound(err) {
 			return err
 		}
@@ -205,6 +220,35 @@ func (ng *nodegroup) DeleteNodes(nodes []*corev1.Node) error {
 			continue
 		}
 
+		_, hasNodeRef, err := unstructured.NestedFieldCopy(machine.UnstructuredContent(), "status", "nodeRef")
+		if err != nil {
+			return err
+		}
+
+		if !hasNodeRef {
+			// A machine that never became a Node never receives a deletion
+			// timestamp, because nothing drains it. Without this check the
+			// annotation written by the previous call is ignored and the target
+			// size falls by one on every autoscaler pass until minSize.
+			if _, markedForDeletion := machine.GetAnnotations()[machineDeleteAnnotationKey]; markedForDeletion {
+				klog.V(4).Infof("Machine %q already marked for deletion, skipping replica decrement", machine.GetName())
+				continue
+			}
+		}
+
+		if hasNodeRef && isPendingMachineProviderID(providerID) {
+			// The request was built from an instance list that reported this
+			// machine as pending. One that registered a Node since then must go
+			// through the regular scale-down path, which this path bypasses.
+			klog.V(4).Infof("Machine %q registered a Node after the pending removal request, skipping deletion", machine.GetName())
+			continue
+		}
+
+		if onlyFailed && replicas <= ng.MinSize() {
+			klog.Warningf("%s: min size %d reached, keeping the remaining failed machines", ng.Id(), ng.MinSize())
+			break
+		}
+
 		if err := nodeGroup.scalableResource.MarkMachineForDeletion(machine); err != nil {
 			return err
 		}
@@ -218,6 +262,16 @@ func (ng *nodegroup) DeleteNodes(nodes []*corev1.Node) error {
 	}
 
 	return nil
+}
+
+// allFailedMachines returns true when every given node stands for a Machine in failed state.
+func allFailedMachines(nodes []*corev1.Node) bool {
+	for _, node := range nodes {
+		if !isFailedMachineProviderID(normalizedProviderString(node.Spec.ProviderID)) {
+			return false
+		}
+	}
+	return true
 }
 
 // ForceDeleteNodes deletes nodes from the group regardless of constraints.
@@ -234,6 +288,16 @@ func (ng *nodegroup) ForceDeleteNodes(nodes []*corev1.Node) error {
 func (ng *nodegroup) DecreaseTargetSize(delta int) error {
 	if delta >= 0 {
 		return fmt.Errorf("size decrease must be negative")
+	}
+
+	// During a rollout, Cluster API takes the lower replica count from the old MachineSets,
+	// which would remove running nodes instead of the Machines that did not become nodes.
+	rollingOut, err := ng.IsMachineDeploymentAndRollingOut()
+	if err != nil {
+		return err
+	}
+	if rollingOut {
+		return fmt.Errorf("node group %q is rolling out, target size will not be decreased", ng.Id())
 	}
 
 	size, err := ng.scalableResource.Replicas()
