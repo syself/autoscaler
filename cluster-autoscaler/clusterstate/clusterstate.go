@@ -98,7 +98,9 @@ type IncorrectNodeGroupSize struct {
 	ExpectedSize int
 	// CurrentSize is the size of the node group measured on the kubernetes side.
 	CurrentSize int
-	// FirstObserved is the time when the given difference occurred.
+	// FirstObserved is the time when the given difference occurred, or the time of the last failed
+	// attempt to fix it (see ResetIncorrectNodeGroupSizeObservation). The size is only fixed once
+	// the node group's max node provision time has elapsed since this time.
 	FirstObserved time.Time
 }
 
@@ -499,38 +501,36 @@ func (csr *ClusterStateRegistry) NodeGroupScaleUpSafety(nodeGroup cloudprovider.
 	return NodeGroupScalingSafety{SafeToScale: isHealthy && !backoffStatus.IsBackedOff, Healthy: isHealthy, BackoffStatus: backoffStatus}
 }
 
-func (csr *ClusterStateRegistry) getProvisionedAndTargetSizesForNodeGroup(nodeGroupName string) (provisioned, target int, ok bool) {
+func (csr *ClusterStateRegistry) getUpcomingNodesInNodeGroup(nodeGroupName string) (upcoming int, ok bool) {
 	if len(csr.acceptableRanges) == 0 {
 		klog.Warningf("AcceptableRanges have not been populated yet. Skip checking")
-		return 0, 0, false
+		return 0, false
 	}
 
 	acceptable, found := csr.acceptableRanges[nodeGroupName]
 	if !found {
 		klog.Warningf("Failed to find acceptable ranges for %v", nodeGroupName)
-		return 0, 0, false
+		return 0, false
 	}
-	target = acceptable.CurrentTarget
 
 	readiness, found := csr.perNodeGroupReadiness[nodeGroupName]
 	if !found {
-		// No need to warn if node group has size 0 (was scaled to 0 before).
 		if acceptable.MinNodes != 0 {
+			// No need to warn if node group has size 0 (was scaled to 0 before).
 			klog.Warningf("Failed to find readiness information for %v", nodeGroupName)
 		}
-		return 0, target, true
+		return acceptable.CurrentTarget, true
 	}
-	provisioned = len(readiness.Registered) - len(readiness.NotStarted)
-
-	return provisioned, target, true
+	// TODO: Unify the logic determining the input to calculateUpcomingNodesInNodeGroup() with GetUpcomingNodes().
+	return calculateUpcomingNodesInNodeGroup(readiness, acceptable), true
 }
 
 func (csr *ClusterStateRegistry) areThereUpcomingNodesInNodeGroup(nodeGroupName string) bool {
-	provisioned, target, ok := csr.getProvisionedAndTargetSizesForNodeGroup(nodeGroupName)
+	upcoming, ok := csr.getUpcomingNodesInNodeGroup(nodeGroupName)
 	if !ok {
 		return false
 	}
-	return target > provisioned
+	return upcoming > 0
 }
 
 // IsNodeGroupRegistered returns true if the node group is registered in cluster state.
@@ -541,11 +541,11 @@ func (csr *ClusterStateRegistry) IsNodeGroupRegistered(nodeGroupName string) boo
 
 // IsNodeGroupAtTargetSize returns true if the number of nodes provisioned in the group is equal to the target number of nodes.
 func (csr *ClusterStateRegistry) IsNodeGroupAtTargetSize(nodeGroupName string) bool {
-	provisioned, target, ok := csr.getProvisionedAndTargetSizesForNodeGroup(nodeGroupName)
+	upcoming, ok := csr.getUpcomingNodesInNodeGroup(nodeGroupName)
 	if !ok {
 		return false
 	}
-	return target == provisioned
+	return upcoming == 0
 }
 
 // IsNodeGroupScalingUp returns true if the node group is currently scaling up.
@@ -588,8 +588,12 @@ func (csr *ClusterStateRegistry) updateAcceptableRanges(targetSize map[string]in
 	for _, nodeGroup := range csr.getRunningNodeGroups() {
 		size := targetSize[nodeGroup.Id()]
 		readiness := csr.perNodeGroupReadiness[nodeGroup.Id()]
+		// Instances that failed to be created never register, and unlike other missing instances they
+		// are not in LongUnregistered. Without this a node group that keeps them at its min size
+		// would stay unhealthy and never scale up again.
+		failedInstances, _, _ := csr.buildInstanceToErrorCodeMappings(csr.cloudProviderNodeInstances[nodeGroup.Id()])
 		result[nodeGroup.Id()] = AcceptableRange{
-			MinNodes:      size - len(readiness.LongUnregistered),
+			MinNodes:      max(0, size-len(readiness.LongUnregistered)-len(failedInstances)),
 			MaxNodes:      size,
 			CurrentTarget: size,
 		}
@@ -1010,6 +1014,21 @@ func (csr *ClusterStateRegistry) GetIncorrectNodeGroupSize(nodeGroupName string)
 	return &result
 }
 
+// ResetIncorrectNodeGroupSizeObservation sets the time the incorrect size of the given node group was
+// first observed to the given time. It makes a failed attempt to fix the size wait for the node group's
+// max node provision time again before the next attempt. The new time is kept for as long as the sizes
+// stay the same.
+func (csr *ClusterStateRegistry) ResetIncorrectNodeGroupSizeObservation(nodeGroupName string, currentTime time.Time) {
+	csr.Lock()
+	defer csr.Unlock()
+	incorrect, found := csr.incorrectNodeGroupSizes[nodeGroupName]
+	if !found {
+		return
+	}
+	incorrect.FirstObserved = currentTime
+	csr.incorrectNodeGroupSizes[nodeGroupName] = incorrect
+}
+
 // GetUpcomingNodes returns how many new nodes will be added shortly to the node groups or should become ready soon.
 // The function may overestimate the number of nodes. The second return value contains the names of upcoming nodes
 // that are already registered in the cluster.
@@ -1030,10 +1049,24 @@ func (csr *ClusterStateRegistry) GetUpcomingNodes() (upcomingCounts map[string]i
 		}
 		readiness := csr.perNodeGroupReadiness[id]
 		ar := csr.acceptableRanges[id]
-		// newNodes is the number of nodes that
-		newNodes := ar.CurrentTarget - (len(readiness.Ready) + len(readiness.Unready) + len(readiness.LongUnregistered))
+		// TODO: Unify the logic determining the input to calculateUpcomingNodesInNodeGroup() with getUpcomingNodesInNodeGroup().
+		newNodes := calculateUpcomingNodesInNodeGroup(readiness, ar)
 		if newNodes <= 0 {
 			// Negative value is unlikely but theoretically possible.
+			continue
+		}
+		// Don't count upcoming nodes for node groups that have upcoming nodes but no
+		// active scale-up request (the request was removed after instance creation
+		// failure or timeout) or are backed off. Otherwise, fake upcoming nodes
+		// injected into the cluster snapshot will make unschedulable pods appear
+		// schedulable, preventing ScaleUp from ever being called and considering
+		// alternative node groups.
+		if _, hasScaleUpRequest := csr.scaleUpRequests[id]; !hasScaleUpRequest {
+			klog.V(4).Infof("Skipping %d upcoming nodes for node group %s: no active scale-up request", newNodes, id)
+			continue
+		}
+		if backoffStatus := csr.backoff.BackoffStatus(nodeGroup, csr.nodeInfosForGroups[id], time.Now()); backoffStatus.IsBackedOff {
+			klog.V(4).Infof("Skipping %d upcoming nodes for backed-off node group %s: %s", newNodes, id, backoffStatus.ErrorInfo.ErrorMessage)
 			continue
 		}
 		upcomingCounts[id] = newNodes
@@ -1044,6 +1077,12 @@ func (csr *ClusterStateRegistry) GetUpcomingNodes() (upcomingCounts map[string]i
 		registeredNodeNames[id] = readiness.NotStarted
 	}
 	return upcomingCounts, registeredNodeNames
+}
+
+// calculateUpcomingNodesInNodeGroup calculates how many upcoming Nodes there are in a given NodeGroup, based on the provided CSR tracking
+// objects for the NodeGroup.
+func calculateUpcomingNodesInNodeGroup(ngReadiness Readiness, ngAcceptableRange AcceptableRange) int {
+	return ngAcceptableRange.CurrentTarget - (len(ngReadiness.Ready) + len(ngReadiness.Unready) + len(ngReadiness.LongUnregistered))
 }
 
 // getRunningNodeGroups returns running node groups, filters out upcoming ones.

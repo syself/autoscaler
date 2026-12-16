@@ -678,6 +678,11 @@ func TestUpcomingNodes(t *testing.T) {
 		MaxTotalUnreadyPercentage: 10,
 		OkTotalUnreadyCount:       1,
 	}, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute, MaxNodeStartupTime: 15 * time.Minute}), asyncnodegroups.NewDefaultAsyncNodeGroupStateChecker())
+
+	clusterstate.RegisterScaleUp(provider.GetNodeGroup("ng1"), 6, now)
+	clusterstate.RegisterScaleUp(provider.GetNodeGroup("ng2"), 1, now)
+	clusterstate.RegisterScaleUp(provider.GetNodeGroup("ng3"), 2, now)
+
 	err := clusterstate.UpdateNodes([]*apiv1.Node{ng1_1, ng2_1, ng3_1, ng4_1, ng5_1, ng5_2}, nil, now)
 	assert.NoError(t, err)
 	assert.Empty(t, clusterstate.GetScaleUpFailures())
@@ -729,8 +734,8 @@ func TestTaintBasedNodeDeletion(t *testing.T) {
 	assert.Empty(t, clusterstate.GetScaleUpFailures())
 
 	upcomingNodes, upcomingRegistered := clusterstate.GetUpcomingNodes()
-	assert.Equal(t, 1, upcomingNodes["ng1"])
-	assert.Empty(t, upcomingRegistered["ng1"]) // Only unregistered.
+	assert.Equal(t, 0, upcomingNodes["ng1"])
+	assert.Empty(t, upcomingRegistered["ng1"])
 }
 
 func TestIncorrectSize(t *testing.T) {
@@ -746,6 +751,7 @@ func TestIncorrectSize(t *testing.T) {
 		OkTotalUnreadyCount:       1,
 	}, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), asyncnodegroups.NewDefaultAsyncNodeGroupStateChecker())
 	now := time.Now()
+
 	clusterstate.UpdateNodes([]*apiv1.Node{ng1_1}, nil, now.Add(-5*time.Minute))
 	incorrect := clusterstate.incorrectNodeGroupSizes["ng1"]
 	assert.Equal(t, 5, incorrect.ExpectedSize)
@@ -781,6 +787,8 @@ func TestUnregisteredNodes(t *testing.T) {
 		MaxTotalUnreadyPercentage: 10,
 		OkTotalUnreadyCount:       1,
 	}, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 10 * time.Second}), asyncnodegroups.NewDefaultAsyncNodeGroupStateChecker())
+
+	clusterstate.RegisterScaleUp(provider.GetNodeGroup("ng1"), 1, time.Now().Add(-time.Minute))
 	err := clusterstate.UpdateNodes([]*apiv1.Node{ng1_1}, nil, time.Now().Add(-time.Minute))
 
 	assert.NoError(t, err)
@@ -1577,6 +1585,7 @@ func TestUpcomingNodesFromUpcomingNodeGroups(t *testing.T) {
 		nodeGroups                        map[string]int
 		expectedGroupsUpcomingNodesNumber map[string]int
 		updateNodes                       bool
+		scaleUpGroups                     map[string]int
 	}{
 		{
 			isUpcomingMockMap:                 map[string]bool{"ng": true},
@@ -1595,12 +1604,14 @@ func TestUpcomingNodesFromUpcomingNodeGroups(t *testing.T) {
 			nodeGroups:                        map[string]int{"ng": 2},
 			expectedGroupsUpcomingNodesNumber: map[string]int{"ng": 2},
 			updateNodes:                       true,
+			scaleUpGroups:                     map[string]int{"ng": 2},
 		},
 		{
 			isUpcomingMockMap:                 map[string]bool{"ng": true},
 			nodeGroups:                        map[string]int{"ng": 2, "ng2": 1},
 			expectedGroupsUpcomingNodesNumber: map[string]int{"ng": 2, "ng2": 1},
 			updateNodes:                       true,
+			scaleUpGroups:                     map[string]int{"ng2": 1},
 		},
 		{
 			isUpcomingMockMap:                 map[string]bool{"ng": true},
@@ -1630,6 +1641,10 @@ func TestUpcomingNodesFromUpcomingNodeGroups(t *testing.T) {
 			nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}),
 			&asyncnodegroups.MockAsyncNodeGroupStateChecker{IsUpcomingNodeGroup: tc.isUpcomingMockMap},
 		)
+
+		for groupName, delta := range tc.scaleUpGroups {
+			clusterstate.RegisterScaleUp(provider.GetNodeGroup(groupName), delta, now)
+		}
 		if tc.updateNodes {
 			err := clusterstate.UpdateNodes([]*apiv1.Node{}, nil, now)
 			assert.NoError(t, err)
@@ -1685,10 +1700,185 @@ func TestHandleInstanceCreationErrors(t *testing.T) {
 	mockMetrics.AssertCalled(t, "RegisterFailedScaleUp", metrics.FailedScaleUpReason("RESOURCE_POOL_EXHAUSTED"), "", "")
 }
 
+func TestGetUpcomingNodesSkipsWithoutScaleUpRequestOrBackoff(t *testing.T) {
+	now := time.Now()
+
+	// Setup: node group "ng1" with target=3 but only 1 ready node.
+	// This means newNodes = 2 in the upcoming calculation.
+	ng1_1 := BuildTestNode("ng1-1", 1000, 1000)
+	SetNodeReadyState(ng1_1, true, now.Add(-time.Minute))
+
+	provider := testprovider.NewTestCloudProviderBuilder().Build()
+	provider.AddNodeGroup("ng1", 1, 10, 3)
+	provider.AddNode("ng1", ng1_1)
+
+	fakeClient := &fake.Clientset{}
+	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system",
+		kube_record.NewFakeRecorder(5), false, "configmap-1")
+
+	t.Run("no scale-up request means no upcoming nodes", func(t *testing.T) {
+		clusterstate := NewClusterStateRegistry(provider, ClusterStateRegistryConfig{
+			MaxTotalUnreadyPercentage: 10,
+			OkTotalUnreadyCount:       1,
+		}, fakeLogRecorder, newBackoff(),
+			nodegroupconfig.NewDefaultNodeGroupConfigProcessor(
+				config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}),
+			asyncnodegroups.NewDefaultAsyncNodeGroupStateChecker())
+
+		// NO RegisterScaleUp — simulates expired/removed request
+		err := clusterstate.UpdateNodes([]*apiv1.Node{ng1_1}, nil, now)
+		assert.NoError(t, err)
+
+		upcomingNodes, _ := clusterstate.GetUpcomingNodes()
+		// Bug fix: without a scale-up request, upcoming should be 0
+		// even though target (3) > ready nodes (1).
+		assert.Equal(t, 0, upcomingNodes["ng1"])
+	})
+
+	t.Run("with active scale-up request upcoming nodes are counted", func(t *testing.T) {
+		clusterstate := NewClusterStateRegistry(provider, ClusterStateRegistryConfig{
+			MaxTotalUnreadyPercentage: 10,
+			OkTotalUnreadyCount:       1,
+		}, fakeLogRecorder, newBackoff(),
+			nodegroupconfig.NewDefaultNodeGroupConfigProcessor(
+				config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}),
+			asyncnodegroups.NewDefaultAsyncNodeGroupStateChecker())
+
+		clusterstate.RegisterScaleUp(provider.GetNodeGroup("ng1"), 2, now)
+		err := clusterstate.UpdateNodes([]*apiv1.Node{ng1_1}, nil, now)
+		assert.NoError(t, err)
+
+		upcomingNodes, _ := clusterstate.GetUpcomingNodes()
+		assert.Equal(t, 2, upcomingNodes["ng1"])
+	})
+
+	t.Run("backed-off node group means no upcoming nodes", func(t *testing.T) {
+		// Use short MaxNodeProvisionTime so the scale-up times out
+		// and puts the group in backoff.
+		mockMetrics := &mockMetrics{}
+		mockMetrics.On("RegisterFailedScaleUp", mock.Anything, mock.Anything, mock.Anything).Return()
+
+		clusterstate := newClusterStateRegistry(provider, ClusterStateRegistryConfig{
+			MaxTotalUnreadyPercentage: 10,
+			OkTotalUnreadyCount:       1,
+		}, fakeLogRecorder, newBackoff(),
+			nodegroupconfig.NewDefaultNodeGroupConfigProcessor(
+				config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 2 * time.Minute}),
+			asyncnodegroups.NewDefaultAsyncNodeGroupStateChecker(), mockMetrics)
+
+		// Register scale-up 3 minutes ago with 2-minute provision time → will timeout
+		clusterstate.RegisterScaleUp(provider.GetNodeGroup("ng1"), 2, now.Add(-3*time.Minute))
+		err := clusterstate.UpdateNodes([]*apiv1.Node{ng1_1}, nil, now)
+		assert.NoError(t, err)
+
+		// After timeout, group is in backoff. Register a new scale-up request.
+		clusterstate.RegisterScaleUp(provider.GetNodeGroup("ng1"), 2, now)
+
+		upcomingNodes, _ := clusterstate.GetUpcomingNodes()
+		// Bug fix: backed-off group should not report upcoming nodes.
+		assert.Equal(t, 0, upcomingNodes["ng1"])
+	})
+}
+
+func TestGetUpcomingNodesWithDeletedNode(t *testing.T) {
+	now := time.Now()
+
+	// Node group "ng1" has target 3: 2 Ready nodes, 1 node whose instance is
+	// gone but whose Node object is still there (Deleted), and 1 new instance
+	// that has not registered yet.
+	ng1_1 := BuildTestNode("ng1-1", 1000, 1000)
+	SetNodeReadyState(ng1_1, true, now.Add(-time.Minute))
+	ng1_2 := BuildTestNode("ng1-2", 1000, 1000)
+	SetNodeReadyState(ng1_2, true, now.Add(-time.Minute))
+	ng1_3 := BuildTestNode("ng1-3", 1000, 1000)
+	SetNodeReadyState(ng1_3, true, now.Add(-time.Minute))
+	ng1_4 := BuildTestNode("ng1-4", 1000, 1000)
+
+	provider := testprovider.NewTestCloudProviderBuilder().WithHasInstance(func(name string) (bool, error) {
+		return name != "ng1-3", nil
+	}).Build()
+	provider.AddNodeGroup("ng1", 1, 10, 3)
+	provider.AddNode("ng1", ng1_1)
+	provider.AddNode("ng1", ng1_2)
+	provider.AddNode("ng1", ng1_3)
+	provider.AddNode("ng1", ng1_4)
+
+	fakeClient := &fake.Clientset{}
+	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system",
+		kube_record.NewFakeRecorder(5), false, "configmap-1")
+	clusterstate := NewClusterStateRegistry(provider, ClusterStateRegistryConfig{
+		MaxTotalUnreadyPercentage: 10,
+		OkTotalUnreadyCount:       1,
+	}, fakeLogRecorder, newBackoff(),
+		nodegroupconfig.NewDefaultNodeGroupConfigProcessor(
+			config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}),
+		asyncnodegroups.NewDefaultAsyncNodeGroupStateChecker())
+
+	clusterstate.RegisterScaleUp(provider.GetNodeGroup("ng1"), 1, now)
+	err := clusterstate.UpdateNodes([]*apiv1.Node{ng1_1, ng1_2, ng1_3}, nil, now)
+	assert.NoError(t, err)
+	assert.Equal(t, []string{"ng1-3"}, clusterstate.perNodeGroupReadiness["ng1"].Deleted)
+
+	// The new instance has not registered yet, so the scale-up is still running.
+	assert.True(t, clusterstate.IsNodeGroupScalingUp("ng1"))
+	upcomingNodes, _ := clusterstate.GetUpcomingNodes()
+	assert.Equal(t, 1, upcomingNodes["ng1"])
+}
+
 type mockMetrics struct {
 	mock.Mock
 }
 
 func (m *mockMetrics) RegisterFailedScaleUp(reason metrics.FailedScaleUpReason, gpuResourceName, gpuType string) {
 	m.Called(reason, gpuResourceName, gpuType)
+}
+
+// createErrorNodeGroup is a node group with instances that failed to be created.
+type createErrorNodeGroup struct {
+	cloudprovider.NodeGroup
+	failed int
+}
+
+func (g *createErrorNodeGroup) Nodes() ([]cloudprovider.Instance, error) {
+	instances, err := g.NodeGroup.Nodes()
+	for i := 0; i < g.failed; i++ {
+		instances = append(instances, cloudprovider.Instance{
+			Id: fmt.Sprintf("failed-%d", i),
+			Status: &cloudprovider.InstanceStatus{
+				State:     cloudprovider.InstanceCreating,
+				ErrorInfo: &cloudprovider.InstanceErrorInfo{ErrorClass: cloudprovider.OtherErrorClass, ErrorCode: "ProvisioningFailed"},
+			},
+		})
+	}
+	return instances, err
+}
+
+func TestNodeGroupHealthyWithFailedInstances(t *testing.T) {
+	now := time.Now()
+	for name, tc := range map[string]struct {
+		target, ready, failed int
+		wantHealthy           bool
+	}{
+		"the only instance failed":         {target: 1, ready: 0, failed: 1, wantHealthy: true},
+		"most instances failed":            {target: 10, ready: 3, failed: 7, wantHealthy: true},
+		"nodes missing for another reason": {target: 10, ready: 3, failed: 1, wantHealthy: false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			provider := testprovider.NewTestCloudProviderBuilder().Build()
+			provider.AddNodeGroup("ng1", tc.target, 20, tc.target)
+			var nodes []*apiv1.Node
+			for i := 0; i < tc.ready; i++ {
+				node := BuildTestNode(fmt.Sprintf("ng1-%d", i), 1000, 1000)
+				SetNodeReadyState(node, true, now.Add(-time.Hour))
+				provider.AddNode("ng1", node)
+				nodes = append(nodes, node)
+			}
+			provider.InsertNodeGroup(&createErrorNodeGroup{NodeGroup: provider.GetNodeGroup("ng1"), failed: tc.failed})
+
+			fakeLogRecorder, _ := utils.NewStatusMapRecorder(&fake.Clientset{}, "kube-system", kube_record.NewFakeRecorder(5), false, "some-map")
+			clusterstate := NewClusterStateRegistry(provider, ClusterStateRegistryConfig{MaxTotalUnreadyPercentage: 45, OkTotalUnreadyCount: 3}, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), asyncnodegroups.NewDefaultAsyncNodeGroupStateChecker())
+			assert.NoError(t, clusterstate.UpdateNodes(nodes, nil, now))
+			assert.Equal(t, tc.wantHealthy, clusterstate.IsNodeGroupHealthy("ng1"))
+		})
+	}
 }
