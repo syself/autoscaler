@@ -1780,6 +1780,51 @@ func TestGetUpcomingNodesSkipsWithoutScaleUpRequestOrBackoff(t *testing.T) {
 	})
 }
 
+func TestGetUpcomingNodesWithDeletedNode(t *testing.T) {
+	now := time.Now()
+
+	// Node group "ng1" has target 3: 2 Ready nodes, 1 node whose instance is
+	// gone but whose Node object is still there (Deleted), and 1 new instance
+	// that has not registered yet.
+	ng1_1 := BuildTestNode("ng1-1", 1000, 1000)
+	SetNodeReadyState(ng1_1, true, now.Add(-time.Minute))
+	ng1_2 := BuildTestNode("ng1-2", 1000, 1000)
+	SetNodeReadyState(ng1_2, true, now.Add(-time.Minute))
+	ng1_3 := BuildTestNode("ng1-3", 1000, 1000)
+	SetNodeReadyState(ng1_3, true, now.Add(-time.Minute))
+	ng1_4 := BuildTestNode("ng1-4", 1000, 1000)
+
+	provider := testprovider.NewTestCloudProviderBuilder().WithHasInstance(func(name string) (bool, error) {
+		return name != "ng1-3", nil
+	}).Build()
+	provider.AddNodeGroup("ng1", 1, 10, 3)
+	provider.AddNode("ng1", ng1_1)
+	provider.AddNode("ng1", ng1_2)
+	provider.AddNode("ng1", ng1_3)
+	provider.AddNode("ng1", ng1_4)
+
+	fakeClient := &fake.Clientset{}
+	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system",
+		kube_record.NewFakeRecorder(5), false, "configmap-1")
+	clusterstate := NewClusterStateRegistry(provider, ClusterStateRegistryConfig{
+		MaxTotalUnreadyPercentage: 10,
+		OkTotalUnreadyCount:       1,
+	}, fakeLogRecorder, newBackoff(),
+		nodegroupconfig.NewDefaultNodeGroupConfigProcessor(
+			config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}),
+		asyncnodegroups.NewDefaultAsyncNodeGroupStateChecker())
+
+	clusterstate.RegisterScaleUp(provider.GetNodeGroup("ng1"), 1, now)
+	err := clusterstate.UpdateNodes([]*apiv1.Node{ng1_1, ng1_2, ng1_3}, nil, now)
+	assert.NoError(t, err)
+	assert.Equal(t, []string{"ng1-3"}, clusterstate.perNodeGroupReadiness["ng1"].Deleted)
+
+	// The new instance has not registered yet, so the scale-up is still running.
+	assert.True(t, clusterstate.IsNodeGroupScalingUp("ng1"))
+	upcomingNodes, _ := clusterstate.GetUpcomingNodes()
+	assert.Equal(t, 1, upcomingNodes["ng1"])
+}
+
 type mockMetrics struct {
 	mock.Mock
 }
